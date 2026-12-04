@@ -11,6 +11,14 @@ shifted bias on its real head, so argmax predicts one class while the ranking is
   leakage_prior  = leakage score after setting the binary threshold so that the predicted
                    positive rate equals the class prior (an attacker can know base rates from
                    public statistics, but no labels of the victims)
+
+Information-theoretic variants (share of the uncertainty about the attribute that the model removes):
+  nmi        = I(Y; argmax prediction) / H(Y)
+  nmi_prior  = same with the binary prior threshold above
+  nmi_binned = I(Y; decile of the predicted P(y=1)) / H(Y), binary only. Threshold-free like gini,
+               so it does not depend on a shifted bias of the head.
+All three are 0 at independence and 1 when the prediction determines Y. They are plug-in estimates
+with a small positive bias (about (bins-1)(K-1) / (2 N ln 2) bits); the controls show its size.
 """
 import numpy as np
 from sklearn.metrics import (accuracy_score, balanced_accuracy_score, f1_score,
@@ -20,6 +28,26 @@ from sklearn.metrics import (accuracy_score, balanced_accuracy_score, f1_score,
 def leakage_score(balanced_acc, n_classes):
     chance = 1.0 / n_classes
     return (balanced_acc - chance) / (1.0 - chance)
+
+
+def entropy_bits(y):
+    p = np.bincount(np.asarray(y).astype(int)) / len(y)
+    p = p[p > 0]
+    return float(-(p * np.log2(p)).sum())
+
+
+def normalized_mi(y_true, z):
+    """I(Y; Z) / H(Y) for discrete Y and Z (plug-in estimate, in bits)."""
+    y_true, z = np.asarray(y_true).astype(int), np.asarray(z).astype(int)
+    h = entropy_bits(y_true)
+    if h == 0:
+        return float("nan")
+    joint = np.zeros((y_true.max() + 1, z.max() + 1))
+    np.add.at(joint, (y_true, z), 1)
+    joint /= joint.sum()
+    py, pz = joint.sum(1, keepdims=True), joint.sum(0, keepdims=True)
+    nz = joint > 0
+    return float((joint[nz] * np.log2(joint[nz] / (py @ pz)[nz])).sum() / h)
 
 
 def classification_metrics(y_true, probs, n_classes, prior=None):
@@ -48,6 +76,13 @@ def classification_metrics(y_true, probs, n_classes, prior=None):
         thr = np.quantile(probs[:, 1], 1 - prior)
         y_prior = (probs[:, 1] > thr).astype(int)
         out["leakage_prior"] = leakage_score(balanced_accuracy_score(y_true, y_prior), 2)
+        out["nmi_prior"] = normalized_mi(y_true, y_prior)
+    out["nmi"] = normalized_mi(y_true, y_pred)
+    out.setdefault("nmi_prior", float("nan"))
+    out["nmi_binned"] = float("nan")
+    if n_classes == 2:
+        edges = np.unique(np.quantile(probs[:, 1], np.linspace(0, 1, 11)[1:-1]))
+        out["nmi_binned"] = normalized_mi(y_true, np.searchsorted(edges, probs[:, 1], side="right"))
     return {k: float(v) for k, v in out.items()}
 
 

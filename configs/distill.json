@@ -1,0 +1,6 @@
+{
+  "student_lr": 0.0003,
+  "student_batch_size": 1024,
+  "student_epochs": 5,
+  "aux_logits": 3
+}

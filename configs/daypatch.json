@@ -1,0 +1,6 @@
+{
+  "arch": "daypatch",
+  "lr": 0.003,
+  "batch_size": 128,
+  "mask_days": 3
+}

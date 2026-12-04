@@ -87,6 +87,35 @@ class WeekTransformer(nn.Module):
         return self.real_logits(z), self.aux_logit(z)
 
 
+class DayPatchTransformer(nn.Module):
+    """Transformer encoder with one token per day (patch = 1 day), after PatchTST (Nie et al. 2023).
+
+    A week (days, slots) becomes 7 tokens: each day's slots are projected to d_model, a learned
+    position embedding per day is added, then a pre-norm encoder, mean pooling and the two heads.
+    Small on purpose (about 0.1M parameters) and suitable for masked pretraining of whole days.
+    """
+
+    def __init__(self, input_shape, n_classes, aux_logits=3, d_model=64, heads=4, ff_dim=128, blocks=3,
+                 dropout=0.1):
+        super().__init__()
+        days, slots = input_shape[0], input_shape[1]
+        self.embed = nn.Linear(slots, d_model)
+        self.pos = nn.Parameter(torch.randn(1, days, d_model) * 0.02)
+        layer = nn.TransformerEncoderLayer(d_model, heads, ff_dim, dropout, activation="gelu",
+                                           batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, blocks, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.real_logits = nn.Linear(d_model, n_classes)
+        self.aux_logit = nn.Linear(d_model, aux_logits)
+
+    def encode(self, x):
+        return self.norm(self.encoder(self.embed(x) + self.pos)).mean(dim=1)
+
+    def forward(self, x):
+        z = self.encode(x)
+        return self.real_logits(z), self.aux_logit(z)
+
+
 class GRUNet(nn.Module):
     """GRU over the week as one sequence of days*slots steps with one feature per step."""
 
@@ -103,7 +132,8 @@ class GRUNet(nn.Module):
         return self.real_logits(z), self.aux_logit(z)
 
 
-ARCHS = {"mlp": MLP, "wang": WangCNN, "transformer": WeekTransformer, "gru": GRUNet}
+ARCHS = {"mlp": MLP, "wang": WangCNN, "transformer": WeekTransformer, "gru": GRUNet,
+         "daypatch": DayPatchTransformer}
 
 
 def make_builder(arch, input_shape, n_classes, aux_logits, device="cpu", init="glorot", **kwargs):
@@ -124,6 +154,26 @@ def clone(builder, model):
     """Fresh model with the same weights (the shared initialisation)."""
     m = builder()
     m.load_state_dict(model.state_dict())
+    return m
+
+
+@torch.no_grad()
+def slice_from(builder, model):
+    """Smaller model (from `builder`) whose weights are the leading slice of `model`'s weights.
+
+    Every tensor of the small model is filled with the first entries of the tensor of the same name in
+    `model` along each dimension, e.g. an MLP with 128 hidden units gets the first 128 units of each
+    hidden layer of a 256-unit start: a sub-network of the shared initialisation.
+    """
+    m = builder()
+    src = model.state_dict()
+    sd = m.state_dict()
+    for name, p in sd.items():
+        q = src[name]
+        if p.dim() != q.dim() or any(a > b for a, b in zip(p.shape, q.shape)):
+            raise ValueError(f"cannot slice {name}: {tuple(q.shape)} -> {tuple(p.shape)}")
+        sd[name] = q[tuple(slice(0, s) for s in p.shape)].clone()
+    m.load_state_dict(sd)
     return m
 
 

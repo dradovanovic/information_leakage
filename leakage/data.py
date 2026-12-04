@@ -24,15 +24,48 @@ class Split:
     y_test: np.ndarray
     hh_test: np.ndarray
     n_classes: int
+    # optional unlabelled weeks of a separate household group (student input "public_load")
+    x_public: np.ndarray = None
+    hh_public: np.ndarray = None
+    # optional labels of a benign second task per week (-1 = unknown), see load_weekly()
+    t_train: np.ndarray = None
+    t_val: np.ndarray = None
+    t_test: np.ndarray = None
+    n_task: int = 0
 
 
-def load_weekly(load_path, cat_path, label):
-    """Return (X [n_weeks, 7, slots], y [n_weeks], households [n_weeks]) for one attribute."""
+SEASONS = ("winter", "spring", "summer", "autumn")
+
+
+def season_of_week(year_week):
+    """"2009-30" -> 0 winter (ISO weeks 49-52 and 1-9), 1 spring (10-22), 2 summer (23-35), 3 autumn (36-48)."""
+    w = np.array([int(str(s).split("-")[1]) for s in year_week])
+    return np.select([(w >= 49) | (w <= 9), w <= 22, w <= 35], [0, 1, 2], default=3)
+
+
+def consumption_class(x, n_classes=3):
+    """Class of each week by its total consumption (equal-sized classes over all weeks)."""
+    tot = x.reshape(len(x), -1).sum(axis=1)
+    edges = np.quantile(tot, np.linspace(0, 1, n_classes + 1)[1:-1])
+    return np.searchsorted(edges, tot, side="right")
+
+
+def load_weekly(load_path, cat_path, label, task=None):
+    """Return (X [n_weeks, 7, slots], y [n_weeks], households [n_weeks]) for one attribute.
+
+    With `task` a fourth array is returned: the label of a benign second task per week
+    (classes 0..K-1, -1 = unknown). task = "season" (from the week of the year), "consumption"
+    (three classes of weekly total consumption) or the name of another attribute column
+    (households without that attribute are kept and get -1).
+    """
     load = pd.read_hdf(load_path)
     cat = pd.read_hdf(cat_path)
     if label not in cat.columns:
         raise KeyError(f"Label '{label}' not in categorical data. Available: {sorted(c for c in cat.columns if c != 'Household')}")
-    cat = cat.drop_duplicates("Household").set_index("Household")[label]
+    cat_all = cat.drop_duplicates("Household").set_index("Household")
+    if task and task not in ("season", "consumption") and task not in cat_all.columns:
+        raise KeyError(f"Task '{task}' is not season, consumption or a column of the categorical data")
+    cat = cat_all[label]
     cat = pd.to_numeric(cat, errors="coerce").fillna(-1).astype(int)
     cat = cat[cat >= 0]
 
@@ -47,7 +80,17 @@ def load_weekly(load_path, cat_path, label):
     classes = np.sort(cat.unique())
     remap = {c: i for i, c in enumerate(classes)}
     y = cat.loc[hh].map(remap).to_numpy()
-    return x, y, np.asarray(hh)
+    if not task:
+        return x, y, np.asarray(hh)
+    if task == "season":
+        t = season_of_week(load.index.get_level_values("Year_Week"))
+    elif task == "consumption":
+        t = consumption_class(x)
+    else:
+        tc = pd.to_numeric(cat_all[task], errors="coerce").fillna(-1).astype(int)
+        tmap = {c: i for i, c in enumerate(np.sort(tc[tc >= 0].unique()))}
+        t = tc.loc[hh].map(tmap).fillna(-1).astype(int).to_numpy()
+    return x, y, np.asarray(hh), np.asarray(t)
 
 
 def to_hourly(x):
@@ -59,11 +102,15 @@ def to_hourly(x):
     return x.reshape(n, d, 24, per_hour).sum(axis=-1)
 
 
-def household_split(x, y, hh, seed, test_size=0.2, val_size=0.1, max_weeks_per_household=None):
+def household_split(x, y, hh, seed, test_size=0.2, val_size=0.1, max_weeks_per_household=None,
+                    public_size=0.0, t=None):
     """Stratified split on HOUSEHOLDS, so no household appears in two parts.
 
     Households are stratified by their label; each household keeps all its weeks
     (optionally subsampled to `max_weeks_per_household` for fast CPU runs).
+    public_size > 0 first sets aside that share of households as an unlabelled "public" group
+    (their labels are never used); test_size and val_size then apply to the remaining households.
+    With public_size = 0 the split is identical to earlier versions.
     """
     rng = np.random.default_rng(seed)
     if max_weeks_per_household:
@@ -75,9 +122,15 @@ def household_split(x, y, hh, seed, test_size=0.2, val_size=0.1, max_weeks_per_h
             idx.append(rows)
         idx = np.sort(np.concatenate(idx))
         x, y, hh = x[idx], y[idx], hh[idx]
+        t = None if t is None else t[idx]
 
     hh_labels = pd.Series(y, index=hh).groupby(level=0).first()
     h_ids, h_y = hh_labels.index.values, hh_labels.values
+    h_public = np.array([], dtype=h_ids.dtype)
+    if public_size and public_size > 0:
+        h_ids, h_public = train_test_split(h_ids, test_size=public_size, random_state=seed + 10_000,
+                                           stratify=h_y)
+        h_y = hh_labels.loc[h_ids].values
     h_trval, h_test = train_test_split(h_ids, test_size=test_size, random_state=seed, stratify=h_y)
     y_trval = hh_labels.loc[h_trval].values
     h_train, h_val = train_test_split(h_trval, test_size=val_size / (1 - test_size), random_state=seed,
@@ -91,7 +144,15 @@ def household_split(x, y, hh, seed, test_size=0.2, val_size=0.1, max_weeks_per_h
     xva, yva, hva = take(h_val)
     xte, yte, hte = take(h_test)
     assert not (set(htr) & set(hte)) and not (set(htr) & set(hva)), "household leakage between splits"
-    return Split(xtr, ytr, htr, xva, yva, hva, xte, yte, hte, int(len(np.unique(y))))
+    xpu = hpu = None
+    if len(h_public):
+        xpu, _, hpu = take(h_public)
+        assert not (set(hpu) & (set(htr) | set(hva) | set(hte))), "public households overlap the splits"
+    sp = Split(xtr, ytr, htr, xva, yva, hva, xte, yte, hte, int(len(np.unique(y))), xpu, hpu)
+    if t is not None:
+        sp.t_train, sp.t_val, sp.t_test = (t[np.isin(hh, ids)] for ids in (h_train, h_val, h_test))
+        sp.n_task = int(t.max()) + 1
+    return sp
 
 
 def standardise(split, mode="global"):
@@ -111,6 +172,8 @@ def standardise(split, mode="global"):
         return ((a - mu) / sd).astype("float32")
 
     split.x_train, split.x_val, split.x_test = tf_(split.x_train), tf_(split.x_val), tf_(split.x_test)
+    if split.x_public is not None:
+        split.x_public = tf_(split.x_public)
     return split
 
 

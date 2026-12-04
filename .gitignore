@@ -30,3 +30,6 @@ Thumbs.db
 
 # Local environments
 .venv/
+
+# Slurm logs (cluster)
+/logs/

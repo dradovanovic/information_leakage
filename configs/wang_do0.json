@@ -1,0 +1,6 @@
+{
+  "arch": "wang",
+  "dropout": 0.0,
+  "lr": 0.003,
+  "batch_size": 1024
+}
