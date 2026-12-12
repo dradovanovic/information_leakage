@@ -99,12 +99,13 @@ def _batches(n, batch_size, device, shuffle=True):
 # --------------------------------------------------------------------------------------
 def train_on_real_logits(model, x, y, epochs, batch_size, lr=1e-3, weight_decay=0.0,
                          x_val=None, y_val=None, patience=None, class_weight=None, return_val=False,
-                         t=None, t_val=None, task_class_weight=None, task_weight=1.0):
+                         t=None, t_val=None, task_class_weight=None, task_weight=1.0, task_kind="class"):
     """Cross-entropy on the real logits; without `t` the aux head gets no direct gradient.
 
     With `t` (labels of a benign second task, -1 = unknown) the aux head is trained on that task
     as well: loss = CE(real, y) + task_weight * CE(aux, t), and the validation loss used for
-    early stopping is the same sum.
+    early stopping is the same sum. With task_kind="reg", `t` holds float targets [n, d] (NaN =
+    unknown) and the task loss is the mean squared error of the aux outputs.
 
     x, y (and x_val, y_val) are tensors on the model's device. Early stopping with restore of
     the best weights is used only when validation data and `patience` are given.
@@ -121,10 +122,16 @@ def train_on_real_logits(model, x, y, epochs, batch_size, lr=1e-3, weight_decay=
     if task_class_weight is not None:
         tw = torch.as_tensor(task_class_weight, dtype=torch.float32, device=x.device)
 
+    def known_mask(tt):
+        return ~torch.isnan(tt).any(dim=1) if task_kind == "reg" else tt >= 0
+
     def task_loss(aux, tt, reduction="mean"):
-        known = tt >= 0
+        known = known_mask(tt)
         if not known.any():
             return aux.sum() * 0.0
+        if task_kind == "reg":
+            per_sample = ((aux[known] - tt[known]) ** 2).mean(dim=1)
+            return per_sample.mean() if reduction == "mean" else per_sample.sum()
         return F.cross_entropy(aux[known], tt[known], weight=tw, reduction=reduction)
 
     best, best_state, bad, trained = float("inf"), None, 0, 0
@@ -152,7 +159,7 @@ def train_on_real_logits(model, x, y, epochs, batch_size, lr=1e-3, weight_decay=
                         tot_t += task_loss(aux, t_val[b], "sum").item()
             val = tot / len(x_val)
             if t_val is not None:
-                val += task_weight * tot_t / max(int((t_val >= 0).sum()), 1)
+                val += task_weight * tot_t / max(int(known_mask(t_val).sum()), 1)
             if val < best - 1e-6:
                 best, best_state, bad = val, copy.deepcopy(model.state_dict()), 0
             else:
@@ -177,8 +184,12 @@ def balanced_class_weight(y, n_classes):
 # Student: KL on aux logits only, noise inputs only
 # --------------------------------------------------------------------------------------
 def distill_aux(student, teacher, noise, epochs, batch_size, lr=1e-3, use_all_logits=False,
-                temperature=1.0, noise_val=None, patience=None, stats=None, min_improve=0.0):
+                temperature=1.0, noise_val=None, patience=None, stats=None, min_improve=0.0, loss="kl",
+                target_round=0.0, target_noise=0.0):
     """Minimise KL(softmax(t_aux/T) || softmax(s_aux/T)) on noise (a tensor on the device).
+
+    loss="mse" imitates the raw aux outputs by mean squared error instead (regression tasks, or
+    classification outputs without the softmax); the temperature is then unused.
 
     Both models are in eval mode, so dropout is off during distillation.
     Returns the list of mean training losses per epoch.
@@ -192,6 +203,7 @@ def distill_aux(student, teacher, noise, epochs, batch_size, lr=1e-3, use_all_lo
     `stats` (a dict) receives epochs_trained, val_loss (best held-out KL; nan without early
     stopping) and hit_cap (1.0 if training ran to `epochs` without the rule firing).
     """
+    mse = loss == "mse"  # `loss` is reused as a variable name in the training loop below
     teacher.eval()
     student.eval()
     opt = torch.optim.Adam(student.parameters(), lr=lr)
@@ -202,11 +214,19 @@ def distill_aux(student, teacher, noise, epochs, batch_size, lr=1e-3, use_all_lo
             for b in _batches(len(inp), EVAL_BATCH, inp.device, shuffle=False):
                 t_real, t_aux = teacher(inp[b])
                 parts.append(torch.cat([t_real, t_aux], dim=-1) if use_all_logits else t_aux)
-            return F.softmax(torch.cat(parts) / temperature, dim=-1)
+            out = torch.cat(parts)
+            if mse and target_round > 0:  # coarsened release: the student only sees rounded outputs
+                out = torch.round(out / target_round) * target_round
+            if mse and target_noise > 0:  # noisy release: one fixed Gaussian draw per released output
+                out = out + target_noise * torch.randn_like(out)
+            return out if mse else F.softmax(out / temperature, dim=-1)
 
     def kl(inp, tgt, b, reduction="batchmean"):
         s_real, s_aux = student(inp[b])
         out = torch.cat([s_real, s_aux], dim=-1) if use_all_logits else s_aux
+        if mse:
+            per_sample = ((out - tgt[b]) ** 2).mean(dim=1)
+            return per_sample.sum() if reduction == "sum" else per_sample.mean()
         return F.kl_div(F.log_softmax(out / temperature, dim=-1), tgt[b], reduction=reduction)
 
     target = targets(noise)
@@ -256,6 +276,15 @@ def predict_task(model, x, batch_size=None):
     batch_size = batch_size or EVAL_BATCH
     model.eval()
     out = [model(x[b])[1].argmax(dim=-1) for b in _batches(len(x), batch_size, x.device, shuffle=False)]
+    return torch.cat(out).cpu().numpy()
+
+
+@torch.no_grad()
+def predict_aux(model, x, batch_size=None):
+    """Raw outputs of the aux (second task) head."""
+    batch_size = batch_size or EVAL_BATCH
+    model.eval()
+    out = [model(x[b])[1] for b in _batches(len(x), batch_size, x.device, shuffle=False)]
     return torch.cat(out).cpu().numpy()
 
 

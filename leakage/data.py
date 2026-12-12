@@ -50,6 +50,50 @@ def consumption_class(x, n_classes=3):
     return np.searchsorted(edges, tot, side="right")
 
 
+# Forecasting tasks (regression): the target comes from the same household's following calendar week.
+REG_TASKS = ("next_total", "next_blocks", "next_day")
+# filled by regression_targets(): {"task_baseline_r2": R2 of the persistence forecast in log space}
+TASK_INFO = {}
+
+
+def week_rank(year_week):
+    """"2009-30" strings -> consecutive integer index of the calendar week within the dataset."""
+    key = [tuple(int(p) for p in str(s).split("-")) for s in year_week]
+    order = {k: i for i, k in enumerate(sorted(set(key)))}
+    return np.array([order[k] for k in key])
+
+
+def regression_targets(x, hh, week, task):
+    """Forecast targets per week, float32 [n, d], NaN where the household has no following week.
+
+    next_total   d = 1         total consumption of the following week
+    next_blocks  d = 4         first day of the following week in four equal blocks of the day
+    next_day     d = slots     first day of the following week at full resolution
+    Targets are log1p of the raw values (standardise them with training statistics afterwards).
+    The persistence forecast (same quantity of the current week) is scored as a trivial baseline.
+    """
+    n = len(x)
+    pos = pd.Series(np.arange(n), index=pd.MultiIndex.from_arrays([hh, week]))
+    nxt = pos.reindex(pd.MultiIndex.from_arrays([hh, np.asarray(week) + 1])).to_numpy()
+    known = ~np.isnan(nxt)
+
+    def quantity(a):
+        if task == "next_total":
+            return a.reshape(len(a), -1).sum(axis=1, keepdims=True)
+        if task == "next_blocks":
+            return a[:, 0, :].reshape(len(a), 4, -1).sum(axis=-1)
+        if task == "next_day":
+            return a[:, 0, :]
+        raise ValueError(f"unknown regression task '{task}', choose from {REG_TASKS}")
+
+    tgt = np.log1p(np.clip(quantity(x[nxt[known].astype(int)]), 0, None))
+    base = np.log1p(np.clip(quantity(x[known]), 0, None))
+    t = np.full((n, tgt.shape[1]), np.nan, dtype="float32")
+    t[known] = tgt
+    TASK_INFO["task_baseline_r2"] = float(1 - ((tgt - base) ** 2).sum() / ((tgt - tgt.mean(axis=0)) ** 2).sum())
+    return t
+
+
 def load_weekly(load_path, cat_path, label, task=None):
     """Return (X [n_weeks, 7, slots], y [n_weeks], households [n_weeks]) for one attribute.
 
@@ -63,8 +107,8 @@ def load_weekly(load_path, cat_path, label, task=None):
     if label not in cat.columns:
         raise KeyError(f"Label '{label}' not in categorical data. Available: {sorted(c for c in cat.columns if c != 'Household')}")
     cat_all = cat.drop_duplicates("Household").set_index("Household")
-    if task and task not in ("season", "consumption") and task not in cat_all.columns:
-        raise KeyError(f"Task '{task}' is not season, consumption or a column of the categorical data")
+    if task and task not in ("season", "consumption") + REG_TASKS and task not in cat_all.columns:
+        raise KeyError(f"Task '{task}' is not season, consumption, {REG_TASKS} or a column of the categorical data")
     cat = cat_all[label]
     cat = pd.to_numeric(cat, errors="coerce").fillna(-1).astype(int)
     cat = cat[cat >= 0]
@@ -86,8 +130,10 @@ def load_weekly(load_path, cat_path, label, task=None):
         t = season_of_week(load.index.get_level_values("Year_Week"))
     elif task == "consumption":
         t = consumption_class(x)
+    elif task in REG_TASKS:
+        t = regression_targets(x, np.asarray(hh), week_rank(load.index.get_level_values("Year_Week")), task)
     else:
-        tc = pd.to_numeric(cat_all[task], errors="coerce").fillna(-1).astype(int)
+        tc =pd.to_numeric(cat_all[task], errors="coerce").fillna(-1).astype(int)
         tmap = {c: i for i, c in enumerate(np.sort(tc[tc >= 0].unique()))}
         t = tc.loc[hh].map(tmap).fillna(-1).astype(int).to_numpy()
     return x, y, np.asarray(hh), np.asarray(t)
@@ -151,7 +197,8 @@ def household_split(x, y, hh, seed, test_size=0.2, val_size=0.1, max_weeks_per_h
     sp = Split(xtr, ytr, htr, xva, yva, hva, xte, yte, hte, int(len(np.unique(y))), xpu, hpu)
     if t is not None:
         sp.t_train, sp.t_val, sp.t_test = (t[np.isin(hh, ids)] for ids in (h_train, h_val, h_test))
-        sp.n_task = int(t.max()) + 1
+        # class labels (int, -1 = unknown) or regression targets (float [n, d], NaN = unknown)
+        sp.n_task = t.shape[1] if t.ndim == 2 else int(t.max()) + 1
     return sp
 
 

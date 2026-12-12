@@ -26,13 +26,14 @@ dataset_files() {
 
 # run_one <dataset> <label> <run-name> [extra run_leakage.py arguments...]
 # Skips a run whose summary.csv already exists, so a job can be resubmitted safely.
+# Optional environment: EXTRA_ARGS (appended to the arguments) and RUN_SUFFIX (appended to the run name).
 run_one() {
-    local dataset="$1" label="$2" run="$3"; shift 3
+    local dataset="$1" label="$2" run="$3${RUN_SUFFIX:-}"; shift 3
     local out="results/$STAGE/$dataset/$label"
     if [ -f "$out/$run/summary.csv" ]; then echo "skip $out/$run (done)"; return 0; fi
     dataset_files "$dataset"
     echo "=== $out/$run"
     python3 run_leakage.py --load-data "$LOAD" --categorical "$CAT" --label "$label" \
-        --device cuda --out "$out" --name "$run" "$@"
+        --device cuda --out "$out" --name "$run" "$@" ${EXTRA_ARGS:-}
     echo "$(date +%F_%T),$STAGE,$dataset,$label,$run,${SLURM_JOB_ID:-local},$CODE_VERSION" >> results/index.csv
 }

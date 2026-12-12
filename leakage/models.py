@@ -41,19 +41,29 @@ class MLP(nn.Module):
 
 
 class WangCNN(nn.Module):
-    """Wang et al. (2019) 2D CNN on a (days, slots) week."""
+    """Wang et al. (2019) 2D CNN on a (days, slots) week.
 
-    def __init__(self, input_shape, n_classes, aux_logits=3, dropout=0.5):
+    `width` is the size of the dense layer (32 in the paper); the two conv layers get 8 * width / 32
+    and 16 * width / 32 filters, so width=32 is the original network and a smaller width scales all
+    three layers by the same factor (width must be a multiple of 4). Flatten is channel-major, so the
+    first c * H * W inputs of the dense layer belong to the first c channels and the leading slice of
+    all weights of a wider network (slice_from) is a sub-network of it.
+    """
+
+    def __init__(self, input_shape, n_classes, aux_logits=3, dropout=0.5, width=32):
         super().__init__()
         days, slots = input_shape[0], input_shape[1]
+        if width < 4 or width % 4:
+            raise ValueError(f"WangCNN width must be a positive multiple of 4 (32 = full size), got {width}")
+        c1, c2 = 8 * width // 32, 16 * width // 32
         self.features = nn.Sequential(
-            nn.Conv2d(1, 8, (2, 3)), nn.ReLU(),
-            nn.Conv2d(8, 16, (3, 3)), nn.ReLU(),
+            nn.Conv2d(1, c1, (2, 3)), nn.ReLU(),
+            nn.Conv2d(c1, c2, (3, 3)), nn.ReLU(),
             nn.MaxPool2d(2, 2), nn.Dropout(dropout), nn.Flatten())
-        flat = 16 * ((days - 3) // 2) * ((slots - 4) // 2)
-        self.d1 = nn.Sequential(nn.Linear(flat, 32), nn.ReLU())
-        self.real_logits = nn.Linear(32, n_classes)
-        self.aux_logit = nn.Linear(32, aux_logits)
+        flat = c2 * ((days - 3) // 2) * ((slots - 4) // 2)
+        self.d1 = nn.Sequential(nn.Linear(flat, width), nn.ReLU())
+        self.real_logits = nn.Linear(width, n_classes)
+        self.aux_logit = nn.Linear(width, aux_logits)
 
     def forward(self, x):
         z = self.d1(self.features(x.reshape(x.shape[0], 1, x.shape[1], x.shape[2])))
@@ -163,12 +173,16 @@ def slice_from(builder, model):
 
     Every tensor of the small model is filled with the first entries of the tensor of the same name in
     `model` along each dimension, e.g. an MLP with 128 hidden units gets the first 128 units of each
-    hidden layer of a 256-unit start: a sub-network of the shared initialisation.
+    hidden layer of a 256-unit start: a sub-network of the shared initialisation. The same holds for a
+    WangCNN with a smaller `width` (first filters of each conv layer, first dense units). A Transformer
+    with fewer `blocks` gets the first encoder blocks and all other tensors unchanged.
     """
     m = builder()
     src = model.state_dict()
     sd = m.state_dict()
     for name, p in sd.items():
+        if name not in src:
+            raise ValueError(f"cannot slice: {name} does not exist in the larger model")
         q = src[name]
         if p.dim() != q.dim() or any(a > b for a, b in zip(p.shape, q.shape)):
             raise ValueError(f"cannot slice {name}: {tuple(q.shape)} -> {tuple(p.shape)}")
